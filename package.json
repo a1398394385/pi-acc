@@ -1,0 +1,46 @@
+{
+  "name": "pi-acc",
+  "version": "0.1.0",
+  "description": "Active Context Compression (ACC) extension for Pi coding agent: model-driven block-level context compaction with prefix stability, protected tail, tiered pressure hints, and native overflow fallback.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a1398394385/pi-acc.git"
+  },
+  "homepage": "https://github.com/a1398394385/pi-acc#readme",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "context-compaction",
+    "acc"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest --run --pool=forks --maxWorkers=1 --no-file-parallelism"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typebox": "^1.3.27",
+    "typescript": "^5.8.0",
+    "vitest": "^4.1.0"
+  },
+  "dependencies": {
+    "acc-tokenizer": "^0.1.0"
+  }
+}
