@@ -109,6 +109,14 @@ function refreshFooterFromSession(
   updateFooter(ctx, formatFooter(runtime, snapshot, contextWindow))
 }
 
+const ACC_SUBCOMMANDS = [
+  { value: 'status', label: 'status', description: '查看当前会话的 ACC 状态与水位' },
+  { value: 'stats', label: 'stats', description: '查看当前分支的压缩统计汇总' },
+  { value: 'detail', label: 'detail', description: '查看逐次压缩运行详情（别名 log）' },
+  { value: 'on', label: 'on', description: '在当前会话临时启用 ACC' },
+  { value: 'off', label: 'off', description: '在当前会话临时停用 ACC' },
+] as const
+
 /** 构造 Pi ACC 扩展工厂，支持在测试或代码嵌入时传入配置覆盖。 */
 export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI) => {
@@ -411,6 +419,13 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
 
     pi.registerCommand('acc', {
       description: '查看或控制 ACC 主动上下文压缩状态（status|stats|detail|on|off）',
+      getArgumentCompletions(argumentPrefix) {
+        const trimmed = argumentPrefix.trimStart()
+        if (/\s/.test(trimmed)) return null
+        const prefix = trimmed.toLowerCase()
+        const items = ACC_SUBCOMMANDS.filter(item => item.value.startsWith(prefix))
+        return items.length > 0 ? items.map(item => ({ ...item })) : null
+      },
       async handler(args, ctx) {
         const sub = args.trim().toLowerCase() || 'status'
         const runtime = runtimeOf(ctx.sessionManager.getSessionId())

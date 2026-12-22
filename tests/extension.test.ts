@@ -33,6 +33,7 @@ type AnyHandler = (event: unknown, ctx: unknown) => unknown
 
 interface RegisteredCommandStub {
   description?: string
+  getArgumentCompletions?: (argumentPrefix: string) => Array<{ value: string; label: string; description?: string }> | null
   handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>
 }
 
@@ -829,6 +830,12 @@ describe('pi-acc extension', () => {
 
     await harness.runCommand('acc', 'log', ctx)
     expect(notices.at(-1)?.message).toContain('ACC 运行详情')
+
+    const complete = harness.commands.get('acc')?.getArgumentCompletions
+    expect(complete?.('')?.map(item => item.value)).toEqual(['status', 'stats', 'detail', 'on', 'off'])
+    expect(complete?.('st')?.map(item => item.value)).toEqual(['status', 'stats'])
+    expect(complete?.('de')?.map(item => item.value)).toEqual(['detail'])
+    expect(complete?.('detail extra')).toBeNull()
 
     await harness.runCommand('acc', 'off', ctx)
     expect(runtime.enabledOverride).toBe(false)
