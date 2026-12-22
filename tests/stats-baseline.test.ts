@@ -88,6 +88,7 @@ describe('resolveBaselineSpec', () => {
   it('falls back to 850K / 175K when contextWindow is unknown', () => {
     expect(resolveBaselineSpec(undefined)).toEqual({
       thresholdTokens: FALLBACK_BASELINE_THRESHOLD_TOKENS,
+      retainTailTokens: 160_000,
       retainTargetTokens: FALLBACK_BASELINE_RETAIN_TARGET_TOKENS,
     })
   })
@@ -156,6 +157,69 @@ describe('protectedTokens parsing and detail/stats analysis', () => {
     expect(stats).toContain('保护区 token：平均 12,000')
 
     expect(formatDetailReport([], summarizeRecords([]))).toContain('暂无压缩记录')
+  })
+
+  it('derives USD rates from real usage.cost and reports net cost savings', () => {
+    const pricedAssistant = (
+      id: string,
+      input: number,
+      cacheRead: number,
+      output: number,
+      toolName?: string,
+    ): SessionEntry => ({
+      type: 'message',
+      id,
+      parentId: null,
+      timestamp: '2026-12-22T05:30:00.000Z',
+      message: {
+        role: 'assistant',
+        api: 'openai-completions',
+        provider: 'magpie',
+        model: 'group/deepseek-flash',
+        stopReason: toolName ? 'toolUse' : 'stop',
+        timestamp: 1,
+        content: toolName
+          ? [{ type: 'toolCall', id: `call-${id}`, name: toolName, arguments: {} }]
+          : [{ type: 'text', text: 'ok' }],
+        usage: {
+          input,
+          output,
+          cacheRead,
+          cacheWrite: 0,
+          totalTokens: input + cacheRead + output,
+          // input $1/M, cacheRead $0.1/M, output $4/M
+          cost: {
+            input: (input * 1) / 1_000_000,
+            output: (output * 4) / 1_000_000,
+            cacheRead: (cacheRead * 0.1) / 1_000_000,
+            cacheWrite: 0,
+            total: (input * 1 + cacheRead * 0.1 + output * 4) / 1_000_000,
+          },
+        },
+      },
+    } as SessionEntry)
+
+    const branch: SessionEntry[] = [
+      pricedAssistant('a1', 10_000, 110_000, 500, 'compress_context'),
+      makeCompressEntry('c1', makeCompressRecord({ depth: 1, tokensBefore: 120_000, tokensAfter: 60_000 })),
+      pricedAssistant('a2', 20_000, 40_000, 100),
+      pricedAssistant('a3', 5_000, 75_000, 100),
+      pricedAssistant('a4', 5_000, 95_000, 100),
+    ]
+    const analysis = analyzeSessionAcc(branch, () => 200_000)
+    const row = analysis.rows[0]!
+    expect(row.savedCost).not.toBeNull()
+    expect(row.extraCost).not.toBeNull()
+    expect(row.netSavedCost).toBeCloseTo((row.savedCost ?? 0) - (row.extraCost ?? 0), 10)
+    expect(analysis.summary.totalNetSavedCost).toBeCloseTo(row.netSavedCost ?? 0, 10)
+
+    const detail = formatDetailReport(analysis.rows, analysis.summary)
+    expect(detail).toContain('净省成本 ')
+    expect(detail).toContain('净省=')
+    expect(detail).toContain('支出$')
+
+    const stats = formatStatsReport(analysis.summary)
+    expect(stats).toContain('估算净节省成本：')
   })
 })
 

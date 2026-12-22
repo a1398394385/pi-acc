@@ -186,6 +186,10 @@ export interface AccStatsSummary {
   averageSummaryTokens: number
   totalProtectedTokens: number
   averageProtectedTokens: number
+  /** 反事实基线估算净节省金额（USD）；无可用单价时为 `null`。 */
+  totalNetSavedCost: number | null
+  /** 归因到 ACC 的额外支出金额（USD，含工具输出与缓存重建差价）；无可用单价时为 `null`。 */
+  totalAccExtraCost: number | null
   latestDepth: number
 }
 
@@ -216,4 +220,10 @@ export interface AccDetailRow {
   avoidedPromptTokens: number
   /** 反事实基线净节省 token（`avoidedPromptTokens - extraOutputTokens - statusTokens`）。 */
   netSavedTokens: number
+  /** 反事实基线毛节省金额（USD，含免除的底座压缩费）；无可用单价时为 `null`。 */
+  savedCost: number | null
+  /** ACC 额外支出金额（USD，含工具输出与压缩后首轮缓存重建差价）；无可用单价时为 `null`。 */
+  extraCost: number | null
+  /** 净节省金额（USD，`savedCost - extraCost`）；无可用单价时为 `null`。 */
+  netSavedCost: number | null
 }

@@ -452,14 +452,31 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
         }
 
         if (sub === 'stats' || sub === 'detail' || sub === 'log') {
-          const analysis = analyzeSessionAcc(branchEntries, (provider, model) => {
-            const matched = ctx.modelRegistry?.find?.(provider, model)
-            if (matched && matched.contextWindow > 0) return matched.contextWindow
-            if (ctx.model && ctx.model.provider === provider && ctx.model.id === model && ctx.model.contextWindow > 0) {
-              return ctx.model.contextWindow
-            }
-            return undefined
-          })
+          const analysis = analyzeSessionAcc(
+            branchEntries,
+            (provider, model) => {
+              const matched = ctx.modelRegistry?.find?.(provider, model)
+              if (matched && matched.contextWindow > 0) return matched.contextWindow
+              if (ctx.model && ctx.model.provider === provider && ctx.model.id === model && ctx.model.contextWindow > 0) {
+                return ctx.model.contextWindow
+              }
+              return undefined
+            },
+            undefined,
+            (provider, model) => {
+              const matched = ctx.modelRegistry?.find?.(provider, model)
+                ?? (ctx.model && ctx.model.provider === provider && ctx.model.id === model ? ctx.model : undefined)
+              if (!matched) return undefined
+              const { input, output, cacheRead, cacheWrite } = matched.cost
+              if (input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) return undefined
+              return {
+                inputPerMillion: input,
+                outputPerMillion: output,
+                cacheReadPerMillion: cacheRead,
+                cacheWritePerMillion: cacheWrite,
+              }
+            },
+          )
           const report = sub === 'stats'
             ? formatStatsReport(analysis.summary)
             : formatDetailReport(analysis.rows, analysis.summary)

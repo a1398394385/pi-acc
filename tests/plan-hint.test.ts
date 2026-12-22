@@ -366,6 +366,8 @@ describe('summarizeRecords and formatStatsReport', () => {
       averageSummaryTokens: 0,
       totalProtectedTokens: 0,
       averageProtectedTokens: 0,
+      totalNetSavedCost: null,
+      totalAccExtraCost: null,
       latestDepth: 0,
     })
     expect(formatStatsReport(empty)).toBe('ACC 统计：暂无压缩记录。')
@@ -398,6 +400,8 @@ describe('summarizeRecords and formatStatsReport', () => {
       averageSummaryTokens: 850,
       totalProtectedTokens: 0,
       averageProtectedTokens: 0,
+      totalNetSavedCost: null,
+      totalAccExtraCost: null,
       latestDepth: 2,
     })
     const report = formatStatsReport(summary)
