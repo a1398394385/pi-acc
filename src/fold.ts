@@ -67,6 +67,15 @@ export function parseCompressRecord(data: unknown): AccCompressRecord | null {
   if (typeof data.writeCount !== 'number' || !Number.isInteger(data.writeCount) || data.writeCount < 0) return null
   if (!isFiniteNumber(data.timestamp)) return null
 
+  let decision: AccCompressRecord['decision']
+  if (data.decision !== undefined) {
+    if (!isRecord(data.decision)) return null
+    const { turn, anchorEntryId } = data.decision
+    if (turn !== null && (typeof turn !== 'number' || !Number.isInteger(turn) || turn < 0)) return null
+    if (anchorEntryId !== null && typeof anchorEntryId !== 'string') return null
+    decision = { turn, anchorEntryId }
+  }
+
   const record: AccCompressRecord = {
     hostEntryId: data.hostEntryId,
     voidedIds: [...data.voidedIds],
@@ -89,6 +98,7 @@ export function parseCompressRecord(data: unknown): AccCompressRecord | null {
     writeCount: data.writeCount,
     timestamp: data.timestamp,
   }
+  if (decision !== undefined) record.decision = decision
   if (data.protectedTokens !== undefined) record.protectedTokens = data.protectedTokens
   if (data.statusTokens !== undefined) record.statusTokens = data.statusTokens
   if (data.hints !== undefined) record.hints = data.hints

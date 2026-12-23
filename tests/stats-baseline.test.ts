@@ -10,8 +10,8 @@ import {
   BASELINE_SUMMARY_OUTPUT_TOKENS,
   FALLBACK_BASELINE_RETAIN_TARGET_TOKENS,
   FALLBACK_BASELINE_THRESHOLD_TOKENS,
-  attributeBaselineSavings,
   resolveBaselineSpec,
+  simulateSession,
 } from '../src/stats-baseline.ts'
 import { ACC_COMPRESS_CUSTOM_TYPE, type AccCompressRecord } from '../src/types.ts'
 
@@ -73,6 +73,47 @@ function makeAssistantEntry(
   } as SessionEntry
 }
 
+function makePricedAssistant(
+  id: string,
+  input: number,
+  cacheRead: number,
+  output: number,
+  toolName?: string,
+): SessionEntry {
+  return {
+    type: 'message',
+    id,
+    parentId: null,
+    timestamp: '2026-12-22T05:30:00.000Z',
+    message: {
+      role: 'assistant',
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      stopReason: toolName ? 'toolUse' : 'stop',
+      timestamp: 1,
+      content: toolName
+        ? [{ type: 'toolCall', id: `call-${id}`, name: toolName, arguments: {} }]
+        : [{ type: 'text', text: 'ok' }],
+      usage: {
+        input,
+        output,
+        cacheRead,
+        cacheWrite: 0,
+        totalTokens: input + cacheRead + output,
+        // input $1/M, cacheRead $0.1/M, output $4/M
+        cost: {
+          input: (input * 1) / 1_000_000,
+          output: (output * 4) / 1_000_000,
+          cacheRead: (cacheRead * 0.1) / 1_000_000,
+          cacheWrite: 0,
+          total: (input * 1 + cacheRead * 0.1 + output * 4) / 1_000_000,
+        },
+      },
+    },
+  } as SessionEntry
+}
+
 function makeCompressEntry(id: string, record: AccCompressRecord): SessionEntry {
   return {
     type: 'custom',
@@ -100,126 +141,136 @@ describe('resolveBaselineSpec', () => {
   })
 })
 
-describe('attributeBaselineSavings', () => {
-  it('triggers counterfactual reset at window ceiling and conserves total savings', () => {
-    const result = attributeBaselineSavings(
+describe('simulateSession', () => {
+  it('keeps negative offset after counterfactual native compaction reset', () => {
+    const result = simulateSession(
       [
-        { seq: 1, promptTokens: 150_000, contextWindow: 200_000 },
-        { seq: 3, promptTokens: 110_000, contextWindow: 200_000 },
-        { seq: 4, promptTokens: 140_000, contextWindow: 200_000 },
+        { accCall: false, seq: 1, input: 150_000, output: 0, cacheRead: 0, cacheWrite: 0, promptTokens: 150_000, contextWindow: 200_000 },
+        { accCall: false, seq: 3, input: 110_000, output: 0, cacheRead: 0, cacheWrite: 0, promptTokens: 110_000, contextWindow: 200_000 },
+        { accCall: false, seq: 4, input: 140_000, output: 0, cacheRead: 0, cacheWrite: 0, promptTokens: 140_000, contextWindow: 200_000 },
       ],
-      [{ index: 0, seq: 2, tokenDropBasis: 60_000 }],
+      [{ seq: 2, tokens: 60_000 }],
       [],
     )
-    // 第 2 轮反事实 110K + 60K = 170K (< 183616)，差额 +60K
-    // 第 3 轮反事实 170K + 30K = 200K (>= 183616)，触顶回落到 23K 并计入 4K 摘要输出，差额 23K - 140K + 4K = -113K
+    // 第 2 轮：原生 110K + 60K = 170K (< 183616)，差额 +60K
+    // 第 3 轮：原生 140K + 60K = 200K (>= 183616)，触发重置回落到 23K 并加 4K 摘要输出，差额 23K - 140K = -117K
     expect(result.counterfactualCompactions).toBe(1)
-    expect(result.avoidedPromptTokensByRecord[0]).toBe(60_000 + (23_000 - 140_000) + BASELINE_SUMMARY_OUTPUT_TOKENS)
+    expect(result.promptDelta).toBe(60_000 + (23_000 - 140_000))
+    expect(result.netSavedTokens).toBe(60_000 + 200_000 + BASELINE_SUMMARY_OUTPUT_TOKENS + (23_000 - 140_000))
+    expect(result.netSavedCost).toBeNull()
+  })
+
+  it('subtracts ACC call overhead across the full cycle', () => {
+    const rates = { inputPerMillion: 1, outputPerMillion: 4, cacheReadPerMillion: 0.1, cacheWritePerMillion: 0 }
+    const result = simulateSession(
+      [
+        { accCall: true, seq: 1, input: 10_000, output: 500, cacheRead: 110_000, cacheWrite: 0, promptTokens: 120_000, contextWindow: 200_000, rates },
+        { accCall: false, seq: 3, input: 20_000, output: 100, cacheRead: 40_000, cacheWrite: 0, promptTokens: 60_000, contextWindow: 200_000, rates },
+      ],
+      [{ seq: 2, tokens: 60_000 }],
+      [],
+    )
+    expect(result.extraInput).toBe(10_000)
+    expect(result.extraOutput).toBe(500)
+    expect(result.extraCacheRead).toBe(110_000)
+    expect(result.promptDelta).toBe(60_000)
+    expect(result.netSavedTokens).toBe(60_000 - (120_000 + 500))
+    expect(result.extraCost).toBeCloseTo((10_000 * 1 + 110_000 * 0.1 + 500 * 4) / 1_000_000, 10)
+    expect(result.netSavedCost).not.toBeNull()
   })
 })
 
-describe('protectedTokens parsing and detail/stats analysis', () => {
-  it('round-trips optional protectedTokens through parseCompressRecord', () => {
-    const withProtected = makeCompressRecord({ protectedTokens: 9_876 })
-    expect(parseCompressRecord(withProtected)?.protectedTokens).toBe(9_876)
+describe('decision anchor, cache summary, and detail/stats analysis', () => {
+  it('round-trips optional protectedTokens and decision through parseCompressRecord', () => {
+    const withDecision = makeCompressRecord({
+      protectedTokens: 9_876,
+      decision: { turn: 3, anchorEntryId: 'a2' },
+    })
+    const parsed = parseCompressRecord(withDecision)
+    expect(parsed?.protectedTokens).toBe(9_876)
+    expect(parsed?.decision).toEqual({ turn: 3, anchorEntryId: 'a2' })
+
+    const explicitNull = parseCompressRecord(makeCompressRecord({ decision: { turn: 1, anchorEntryId: null } }))
+    expect(explicitNull?.decision).toEqual({ turn: 1, anchorEntryId: null })
 
     const legacy = makeCompressRecord()
     delete legacy.protectedTokens
+    delete legacy.decision
     expect(parseCompressRecord(legacy)?.protectedTokens).toBeUndefined()
+    expect(parseCompressRecord(legacy)?.decision).toBeUndefined()
   })
 
-  it('analyzes branch entries, computes per-row net savings equal to summary, and formats detail report', () => {
+  it('does not borrow an older compress_context request when decision.anchorEntryId is null', () => {
     const branch: SessionEntry[] = [
-      makeAssistantEntry('a1', 120_000, 350, 'context_status'),
-      makeAssistantEntry('a2', 122_000, 450, 'compress_context'),
-      makeCompressEntry('c1', makeCompressRecord({ depth: 1, tokensBefore: 122_000, tokensAfter: 62_000, statusTokens: 500 })),
-      makeAssistantEntry('a3', 62_000, 120),
-      makeAssistantEntry('a4', 90_000, 150),
+      makeAssistantEntry('a1', 120_000, 300, 'compress_context'),
+      makeCompressEntry('c1', makeCompressRecord({
+        decision: { turn: 2, anchorEntryId: null },
+        tokensBefore: 90_000,
+        tokensAfter: 60_000,
+      })),
+      makeAssistantEntry('a2', 60_000, 100),
     ]
     const analysis = analyzeSessionAcc(branch, () => 200_000)
-    expect(analysis.rows).toHaveLength(1)
+    expect(analysis.rows[0]?.promptDropTokens).toBeNull()
+  })
+
+  it('computes cache hit rates (overall / steady / first) and formats stats and detail reports', () => {
+    const branch: SessionEntry[] = [
+      makePricedAssistant('a1', 10_000, 110_000, 500, 'compress_context'),
+      makeCompressEntry('c1', makeCompressRecord({
+        decision: { turn: 2, anchorEntryId: 'a1' },
+        depth: 1,
+        tokensBefore: 120_000,
+        tokensAfter: 60_000,
+      })),
+      makePricedAssistant('a2', 20_000, 40_000, 100),
+      makePricedAssistant('a3', 5_000, 75_000, 100),
+      makePricedAssistant('a4', 5_000, 95_000, 100),
+    ]
+    const analysis = analyzeSessionAcc(branch, () => 200_000)
     const row = analysis.rows[0]!
-    expect(row.extraOutputTokens).toBe(800)
     expect(row.promptDropTokens).toBe(60_000)
-    expect(row.protectedTokens).toBe(12_000)
-    expect(row.netSavedTokens).toBe(row.avoidedPromptTokens - 800 - 500)
-    expect(analysis.summary.totalNetSavedTokens).toBe(analysis.rows.reduce((sum, item) => sum + item.netSavedTokens, 0))
-    expect(analysis.summary.averageProtectedTokens).toBe(12_000)
+    expect(row.extraInput).toBe(10_000)
+    expect(row.extraOutput).toBe(500)
+    expect(row.extraCacheRead).toBe(110_000)
+    expect(row.callCost).not.toBeNull()
+    expect(analysis.summary.totalNetSavedCost).not.toBeNull()
+
+    // 总体：read = 110+40+75+95 = 320K, prompt = 120+60+80+100 = 360K
+    expect(analysis.summary.cache.prompt).toBe(360_000)
+    expect(analysis.summary.cache.read).toBe(320_000)
+    // 压缩首轮：仅 a2 (input 20K, read 40K, prompt 60K)
+    expect(analysis.summary.cache.firstCount).toBe(1)
+    expect(analysis.summary.cache.firstInput).toBe(20_000)
+    expect(analysis.summary.cache.first).toBeCloseTo(40_000 / 60_000, 6)
+    // 稳态：a3 + a4 (read 170K, prompt 180K)
+    expect(analysis.summary.cache.steadyPrompt).toBe(180_000)
+    expect(analysis.summary.cache.steady).toBeCloseTo(170_000 / 180_000, 6)
 
     const detail = formatDetailReport(analysis.rows, analysis.summary)
     expect(detail).toContain('ACC 运行详情（共 1 次')
     expect(detail).toContain('保护=12,000')
     expect(detail).toContain('实测降=60,000')
-    expect(detail).toContain('开销=1,300')
+    expect(detail).toContain('费用=$')
+    expect(detail).toContain('缓存命中率：整体')
 
     const stats = formatStatsReport(analysis.summary)
     expect(stats).toContain('基线净节省 token：')
+    expect(stats).toContain('估算净节省成本：')
+    expect(stats).toContain('缓存命中率：整体')
     expect(stats).toContain('保护区 token：平均 12,000')
 
     expect(formatDetailReport([], summarizeRecords([]))).toContain('暂无压缩记录')
   })
 
-  it('derives USD rates from real usage.cost and reports net cost savings', () => {
-    const pricedAssistant = (
-      id: string,
-      input: number,
-      cacheRead: number,
-      output: number,
-      toolName?: string,
-    ): SessionEntry => ({
-      type: 'message',
-      id,
-      parentId: null,
-      timestamp: '2026-12-22T05:30:00.000Z',
-      message: {
-        role: 'assistant',
-        api: 'openai-completions',
-        provider: 'magpie',
-        model: 'group/deepseek-flash',
-        stopReason: toolName ? 'toolUse' : 'stop',
-        timestamp: 1,
-        content: toolName
-          ? [{ type: 'toolCall', id: `call-${id}`, name: toolName, arguments: {} }]
-          : [{ type: 'text', text: 'ok' }],
-        usage: {
-          input,
-          output,
-          cacheRead,
-          cacheWrite: 0,
-          totalTokens: input + cacheRead + output,
-          // input $1/M, cacheRead $0.1/M, output $4/M
-          cost: {
-            input: (input * 1) / 1_000_000,
-            output: (output * 4) / 1_000_000,
-            cacheRead: (cacheRead * 0.1) / 1_000_000,
-            cacheWrite: 0,
-            total: (input * 1 + cacheRead * 0.1 + output * 4) / 1_000_000,
-          },
-        },
-      },
-    } as SessionEntry)
-
+  it('returns null netSavedCost when any participating request lacks pricing', () => {
     const branch: SessionEntry[] = [
-      pricedAssistant('a1', 10_000, 110_000, 500, 'compress_context'),
-      makeCompressEntry('c1', makeCompressRecord({ depth: 1, tokensBefore: 120_000, tokensAfter: 60_000 })),
-      pricedAssistant('a2', 20_000, 40_000, 100),
-      pricedAssistant('a3', 5_000, 75_000, 100),
-      pricedAssistant('a4', 5_000, 95_000, 100),
+      makePricedAssistant('a1', 10_000, 110_000, 500, 'compress_context'),
+      makeCompressEntry('c1', makeCompressRecord({ decision: { turn: 2, anchorEntryId: 'a1' } })),
+      makeAssistantEntry('a2', 60_000, 100),
     ]
     const analysis = analyzeSessionAcc(branch, () => 200_000)
-    const row = analysis.rows[0]!
-    expect(row.savedCost).not.toBeNull()
-    expect(row.extraCost).not.toBeNull()
-    expect(row.netSavedCost).toBeCloseTo((row.savedCost ?? 0) - (row.extraCost ?? 0), 10)
-    expect(analysis.summary.totalNetSavedCost).toBeCloseTo(row.netSavedCost ?? 0, 10)
-
-    const detail = formatDetailReport(analysis.rows, analysis.summary)
-    expect(detail).toContain('净省成本 ')
-    expect(detail).toContain('净省=')
-    expect(detail).toContain('支出$')
-
-    const stats = formatStatsReport(analysis.summary)
-    expect(stats).toContain('估算净节省成本：')
+    expect(analysis.summary.totalNetSavedCost).toBeNull()
   })
 })
 
@@ -255,21 +306,17 @@ describe('milestoneTier retention within same tier', () => {
       pricing: createPricing(),
     })
 
-    // 升到 L2 的 milestone 5
     expect(decideNotices(makeSnap(300_000, 'L2'), runtime)).toHaveLength(1)
     expect(runtime.milestone).toBe(5)
     expect(runtime.milestoneTier).toBe('L2')
 
-    // 同档位内压缩回落到 240K（milestone 2 < 5）：不重置、不重复提醒
     expect(decideNotices(makeSnap(240_000, 'L2'), runtime)).toEqual([])
     expect(runtime.milestone).toBe(5)
 
-    // 跨回 L1 后清零
     expect(decideNotices(makeSnap(150_000, 'L1'), runtime)).toEqual([])
     expect(runtime.milestone).toBe(0)
     expect(runtime.milestoneTier).toBe('L1')
 
-    // 再次升回 L2 240K 时重新按 milestone 2 提醒
     expect(decideNotices(makeSnap(240_000, 'L2'), runtime)).toHaveLength(1)
     expect(runtime.milestone).toBe(2)
     resetRuntime(sid)

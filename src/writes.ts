@@ -66,7 +66,12 @@ export function planWrites(
   tokensBefore: number,
   pricing: AccPricing,
   thinkingMode: 'independent' | 'with-tools' = 'independent',
-  extras?: { hints?: number; statusTokens?: number; timestamp?: number },
+  extras?: {
+    decision?: AccCompressRecord['decision']
+    hints?: number
+    statusTokens?: number
+    timestamp?: number
+  },
 ): AccWritePlan {
   const strong = method === 'strong'
   const targets = new Set(compressedIds)
@@ -358,6 +363,7 @@ export function planWrites(
     writeCount: writeDrafts.length,
     timestamp: extras?.timestamp ?? Date.now(),
   }
+  if (extras?.decision !== undefined) record.decision = extras.decision
   if (extras?.statusTokens !== undefined) record.statusTokens = extras.statusTokens
   if (extras?.hints !== undefined) record.hints = extras.hints
 

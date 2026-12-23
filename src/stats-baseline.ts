@@ -1,10 +1,6 @@
 /**
- * 反事实底座自动压缩仿真与周期比例归因（对齐 Pi 默认压缩参数）。
- *
- * 在不开启 ACC 时，会话上下文会在抵达 Pi 原生自动压缩阈值
- * （`contextWindow - reserveTokens`，默认 `reserveTokens = 16_384`；未知窗口兜底 `850K`）
- * 时触发一次自动压缩，回落至约 `keepRecentTokens + summaryEstimate`
- * （默认 `keepRecentTokens = 20_000`；未知窗口兜底 `175K`），并产生一次摘要输出费。
+ * 反事实底座自动压缩双时间线仿真（对齐 Pi 默认压缩参数）。
+ * 在同一会话内逐次比较实际请求与关闭 ACC 后的原生请求，保留原生重置后的负差额。
  */
 
 /** 与 Pi `DEFAULT_COMPACTION_SETTINGS.reserveTokens` 对齐的默认预留裕度。 */
@@ -49,44 +45,83 @@ export interface BaselineSpec {
   readonly retainTargetTokens: number
 }
 
-/** 反事实轨迹仿真所需的单条有效请求样本。 */
+/** 双时间线仿真所需的单条有效请求样本。 */
 export interface BaselineUsageSample {
+  readonly accCall: boolean
   readonly seq: number
+  readonly input: number
+  readonly output: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
   readonly promptTokens: number
   readonly contextWindow: number | undefined
   readonly rates?: BaselineTokenRates
 }
 
-/** 反事实归因所需的单条 ACC 压缩决策摘要。 */
-export interface BaselineAccRecord {
-  readonly index: number
+/** 双时间线仿真所需的原生 `compaction` 条目。 */
+export interface BaselineNativeCompaction {
   readonly seq: number
-  /** 用于反事实积压追踪与分摊权重的压降基数（优先 `promptDropTokens`，否则 `directSavedTokens`）。 */
-  readonly tokenDropBasis: number
-  /** 是否存在可用单价用于金额归因。 */
-  readonly costEligible?: boolean
+  readonly usage?: {
+    readonly input: number
+    readonly output: number
+    readonly cacheRead: number
+    readonly cacheWrite: number
+  }
+  readonly rates?: BaselineTokenRates
 }
 
-/** 整条会话的反事实基线归因结果。 */
-export interface BaselineAttributionResult {
-  /** 归因到各条压缩记录的避免 prompt 读入 token（未扣除 ACC 自身开销；可含基线重置后的负差）。 */
-  readonly avoidedPromptTokensByRecord: readonly number[]
-  /** 归因到各条压缩记录的反事实毛节省金额（USD，含免除的底座压缩费）；不可计价时为 `null`。 */
-  readonly savedCostByRecord: readonly (number | null)[]
-  /** 仿真过程中反事实曲线触顶并发生底座自动压缩的次数。 */
+/** 双时间线仿真中的一次 ACC 压缩压降事件。 */
+export interface BaselineDrop {
+  readonly seq: number
+  readonly tokens: number
+}
+
+/** 单会话双时间线逐请求仿真汇总结果。 */
+export interface BaselineSimulationResult {
+  /** 普通请求的原生输入量减去实际输入量（允许为负）。 */
+  readonly promptDelta: number
+  /** 原生线与实际线的总用量差（含两侧压缩调用与原生摘要）。 */
+  readonly netSavedTokens: number
+  /** 净节省金额（USD）；任一相关请求无法计价或没有参与样本时为 `null`。 */
+  readonly netSavedCost: number | null
+  /** 仿真过程中原生线触顶并发生自动压缩的次数。 */
   readonly counterfactualCompactions: number
+  readonly extraInput: number
+  readonly extraOutput: number
+  readonly extraCacheRead: number
+  readonly extraCacheWrite: number
+  /** ACC 调用的累计支出（USD）；任一调用无法计价时为 `null`。 */
+  readonly extraCost: number | null
 }
 
-interface ActiveWeightEntry {
-  readonly record: BaselineAccRecord
-  weight: number
+/**
+ * 按给定每百万 token 美元单价计算一次调用的总费用。
+ * @param usage - token 用量桶。
+ * @param rates - 每百万 token 美元单价。
+ * @returns 美元费用。
+ */
+export function costOfTokens(
+  usage: {
+    readonly input: number
+    readonly output: number
+    readonly cacheRead: number
+    readonly cacheWrite: number
+  },
+  rates: BaselineTokenRates,
+): number {
+  return (
+    usage.input * rates.inputPerMillion
+    + usage.output * rates.outputPerMillion
+    + usage.cacheRead * rates.cacheReadPerMillion
+    + usage.cacheWrite * rates.cacheWritePerMillion
+  ) / 1_000_000
 }
 
 /**
  * 根据模型上下文窗口与 Pi 默认压缩策略计算反事实触发阈值和重置水位。
  * @param contextWindow - 上下文窗口大小；未知时走 850K / 175K 兜底。
  * @param policy - 可选策略覆盖。
- * @returns 触发阈值与重置目标总水位。
+ * @returns 触发阈值、保留尾长度与重置目标总水位。
  */
 export function resolveBaselineSpec(
   contextWindow: number | undefined,
@@ -113,126 +148,147 @@ export function resolveBaselineSpec(
 }
 
 /**
- * 在单一会话内仿真「关闭 ACC、仅依赖 Pi 原生自动压缩」的反事实上下文曲线，
- * 并把避免的读入 token 与免除的底座摘要输出按周期权重分摊回各条 ACC 压缩记录。
- * @param validUsage - 按 `seq` 递增的有效请求样本。
- * @param records - 按 `seq` 递增的 ACC 压缩记录摘要。
- * @param realBaseSeqs - 真实分支中已发生的原生 `compaction` entry 序号。
- * @param policy - 可选策略覆盖。
- * @returns 各条压缩记录归因后的避免读入 token 与反事实底座触发次数。
+ * 在单一会话内逐请求比较实际请求与「关闭 ACC、仅依赖 Pi 原生自动压缩」的请求曲线。
+ * 保留原生重置后的负差额，避免跨压缩周期重复计入收益；任一相关请求无法计价时将整段 `netSavedCost` 置为 `null`。
+ * @param samples - 按 `seq` 递增的有效请求样本。
+ * @param drops - 按 `seq` 递增的 ACC 压降事件。
+ * @param compactions - 按 `seq` 递增的原生 `compaction` 事件。
+ * @param policy - 可选底座自动压缩策略覆盖。
+ * @returns 单会话双时间线对比汇总。
  */
-export function attributeBaselineSavings(
-  validUsage: readonly BaselineUsageSample[],
-  records: readonly BaselineAccRecord[],
-  realBaseSeqs: readonly number[],
+export function simulateSession(
+  samples: readonly BaselineUsageSample[],
+  drops: readonly BaselineDrop[],
+  compactions: readonly BaselineNativeCompaction[],
   policy: BaselineCompactionPolicy = {},
-): BaselineAttributionResult {
-  const count = records.length
-  const avoidedPromptTokensByRecord = new Array<number>(count).fill(0)
-  const savedCostAccum = new Array<number>(count).fill(0)
+): BaselineSimulationResult {
+  let promptDelta = 0
+  let netSavedTokens = 0
+  let netSavedCost: number | null = 0
+  let counterfactualCompactions = 0
+  let extraInput = 0
+  let extraOutput = 0
+  let extraCacheRead = 0
+  let extraCacheWrite = 0
+  let extraCost: number | null = 0
+  let touched = false
 
-  if (count === 0 || validUsage.length === 0) {
-    return {
-      avoidedPromptTokensByRecord,
-      savedCostByRecord: records.map(() => null),
-      counterfactualCompactions: 0,
+  // 两线之间的输入差允许为负；底座重置时覆盖旧差额，后续 ACC 只改变当前位置。
+  let offset = 0
+  let previous = 0
+  let index = 0
+  let native = 0
+  let rebuild = false
+
+  const chargeSummary = (event: BaselineNativeCompaction): void => {
+    touched = true
+    if (event.usage === undefined) {
+      netSavedCost = null
+      return
+    }
+    const prompt = event.usage.input + event.usage.cacheRead + event.usage.cacheWrite
+    netSavedTokens -= prompt + event.usage.output
+    if (event.rates === undefined) {
+      netSavedCost = null
+    } else if (netSavedCost !== null) {
+      netSavedCost -= costOfTokens(event.usage, event.rates)
     }
   }
 
-  const active: ActiveWeightEntry[] = []
-  let nextAccIdx = 0
-  let nextRealBaseIdx = 0
-  let prevSample: BaselineUsageSample | undefined
-  let cfPrompt = 0
-  let counterfactualCompactions = 0
+  for (const sample of samples) {
+    while (index < drops.length && drops[index]!.seq < sample.seq) {
+      const drop = drops[index++]!.tokens
+      offset += drop
+      // 同一请求间隔内若还有原生重置，仅补回剩余降幅。
+      previous -= drop
+      rebuild = true
+    }
+    while (native < compactions.length && compactions[native]!.seq < sample.seq) {
+      const event = compactions[native++]!
+      if (index === 0 || event.seq < drops[0]!.seq) continue
+      chargeSummary(event)
+      // 实际线重置时，无 ACC 线仍从原来的水位继续增长。
+      offset += Math.max(0, previous - sample.promptTokens)
+      previous = 0
+      rebuild = true
+    }
+    if (sample.promptTokens > 0) previous = sample.promptTokens
+    if (!sample.accCall && (index === 0 || sample.promptTokens === 0)) continue
 
-  for (const sample of validUsage) {
-    let accDroppedBetween = 0
-    while (nextAccIdx < count) {
-      const candidate = records[nextAccIdx]
-      if (candidate === undefined || candidate.seq >= sample.seq) break
-      nextAccIdx += 1
-      active.push({ record: candidate, weight: Math.max(0, candidate.tokenDropBasis) })
-      accDroppedBetween += Math.max(0, candidate.tokenDropBasis)
+    touched = true
+    if (sample.rates === undefined) {
+      netSavedCost = null
+    } else if (netSavedCost !== null) {
+      netSavedCost -= costOfTokens(sample, sample.rates)
     }
 
-    let hasRealBaseBetween = false
-    while (nextRealBaseIdx < realBaseSeqs.length) {
-      const baseSeq = realBaseSeqs[nextRealBaseIdx]
-      if (baseSeq === undefined || baseSeq >= sample.seq) break
-      nextRealBaseIdx += 1
-      hasRealBaseBetween = true
-    }
-
-    if (prevSample === undefined) {
-      cfPrompt = sample.promptTokens + accDroppedBetween
-    } else {
-      const rawDelta = sample.promptTokens - prevSample.promptTokens
-      if (accDroppedBetween > 0) {
-        cfPrompt = Math.max(0, cfPrompt + rawDelta + accDroppedBetween)
-      } else if (hasRealBaseBetween) {
-        // 真实会话触发原生压缩时：若反事实尚未分叉则保持同步；已分叉时走独立底座周期。
-        cfPrompt = Math.abs(cfPrompt - prevSample.promptTokens) < 1
-          ? sample.promptTokens
-          : Math.max(0, cfPrompt + Math.max(0, rawDelta))
-      } else {
-        cfPrompt = Math.max(0, cfPrompt + rawDelta)
+    if (sample.accCall) {
+      extraInput += sample.input
+      extraOutput += sample.output
+      extraCacheRead += sample.cacheRead
+      extraCacheWrite += sample.cacheWrite
+      netSavedTokens -= sample.promptTokens + sample.output
+      if (sample.rates === undefined) {
+        extraCost = null
+      } else if (extraCost !== null) {
+        extraCost += costOfTokens(sample, sample.rates)
       }
+      continue
     }
-    prevSample = sample
-
-    if (active.length === 0) continue
 
     const spec = resolveBaselineSpec(sample.contextWindow, policy)
-    let baseExtraTokensOnTurn = 0
-    let baseCostOnTurn = 0
-
-    // 仅在反事实确实高于现实且达到底座触发阈值时才模拟重置，防止无分叉会话出现伪触发。
-    if (cfPrompt >= spec.thresholdTokens && cfPrompt > sample.promptTokens) {
+    let prompt = Math.max(0, sample.promptTokens + offset)
+    const reset = prompt >= spec.thresholdTokens
+    if (reset) {
       counterfactualCompactions += 1
-      const preResetPrompt = cfPrompt
-      if (sample.rates !== undefined) {
-        const rebuildRate = sample.rates.cacheWritePerMillion > 0
-          ? Math.max(0, sample.rates.cacheWritePerMillion - sample.rates.cacheReadPerMillion)
-          : Math.max(0, sample.rates.inputPerMillion - sample.rates.cacheReadPerMillion)
-        baseCostOnTurn = (
-          preResetPrompt * sample.rates.cacheReadPerMillion
-          + BASELINE_SUMMARY_OUTPUT_TOKENS * sample.rates.outputPerMillion
-          + spec.retainTailTokens * rebuildRate
-        ) / 1_000_000
+      netSavedTokens += prompt + BASELINE_SUMMARY_OUTPUT_TOKENS
+      if (sample.rates === undefined) {
+        netSavedCost = null
+      } else if (netSavedCost !== null) {
+        netSavedCost += costOfTokens(
+          { input: 0, output: BASELINE_SUMMARY_OUTPUT_TOKENS, cacheRead: prompt, cacheWrite: 0 },
+          sample.rates,
+        )
       }
-      baseExtraTokensOnTurn = BASELINE_SUMMARY_OUTPUT_TOKENS
-      cfPrompt = spec.retainTargetTokens
-
-      const decay = preResetPrompt > 0 ? Math.min(1, spec.retainTargetTokens / preResetPrompt) : 0
-      for (const entry of active) {
-        entry.weight *= decay
-      }
+      prompt = spec.retainTargetTokens
     }
 
-    let totalWeight = 0
-    for (const entry of active) totalWeight += entry.weight
-    if (totalWeight <= 0) continue
+    offset = prompt - sample.promptTokens
+    promptDelta += offset
+    netSavedTokens += offset
+    if (sample.rates === undefined) {
+      netSavedCost = null
+    } else if (netSavedCost !== null) {
+      // 实际用量已包含重建费用；原生线仅在自身重置后重建尾部。
+      const input = reset
+        ? (sample.rates.cacheWritePerMillion > 0 ? 0 : spec.retainTailTokens)
+        : rebuild ? 0 : Math.min(prompt, sample.input)
+      const cacheWrite = reset
+        ? spec.retainTailTokens - input
+        : rebuild ? 0 : Math.min(prompt - input, sample.cacheWrite)
+      netSavedCost += costOfTokens(
+        { input, output: sample.output, cacheRead: prompt - input - cacheWrite, cacheWrite },
+        sample.rates,
+      )
+    }
+    rebuild = false
+  }
 
-    const deltaTokens = cfPrompt - sample.promptTokens
-    const turnTokenPool = deltaTokens + baseExtraTokensOnTurn
-    const turnCostPool = sample.rates === undefined
-      ? 0
-      : (deltaTokens * sample.rates.cacheReadPerMillion) / 1_000_000 + baseCostOnTurn
-    for (const entry of active) {
-      const share = entry.weight / totalWeight
-      if (share === 0) continue
-      const idx = entry.record.index
-      avoidedPromptTokensByRecord[idx] = (avoidedPromptTokensByRecord[idx] ?? 0) + share * turnTokenPool
-      if (entry.record.costEligible) {
-        savedCostAccum[idx] = (savedCostAccum[idx] ?? 0) + share * turnCostPool
-      }
+  if (drops.length > 0) {
+    for (const event of compactions.slice(native)) {
+      if (event.seq > drops[0]!.seq) chargeSummary(event)
     }
   }
 
-  const savedCostByRecord = records.map((rec, idx) => (
-    rec.costEligible ? (savedCostAccum[idx] ?? 0) : null
-  ))
-
-  return { avoidedPromptTokensByRecord, savedCostByRecord, counterfactualCompactions }
+  return {
+    promptDelta,
+    netSavedTokens,
+    netSavedCost: touched ? netSavedCost : null,
+    counterfactualCompactions,
+    extraInput,
+    extraOutput,
+    extraCacheRead,
+    extraCacheWrite,
+    extraCost: extraInput + extraOutput + extraCacheRead + extraCacheWrite > 0 ? extraCost : null,
+  }
 }

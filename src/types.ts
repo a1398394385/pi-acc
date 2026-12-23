@@ -40,6 +40,11 @@ export interface AccRewrite {
 
 /** 一次落盘的压缩声明记录，保存在 `custom` entry (`customType: "acc/compress"`) 的 `data` 中。 */
 export interface AccCompressRecord {
+  /** 本次压缩决策时的 turn 与锚点 entry id；旧日志缺省，显式 `anchorEntryId: null` 表示无法关联历史请求。 */
+  decision?: {
+    turn: number | null
+    anchorEntryId: string | null
+  }
   /** 原位承载摘要的 entry id；降级追加到尾部时为 `null`。 */
   hostEntryId: string | null
   /** 被 `context_edit: null` 整条移除的 entry id 列表。 */
@@ -170,6 +175,22 @@ export interface AccWritePlan {
   supersededTokens: number
 }
 
+/** 当前会话的缓存命中率汇总（保留原始分子与分母）。 */
+export interface AccCacheSummary {
+  overall: number | null
+  steady: number | null
+  first: number | null
+  averageInput: number | null
+  prompt: number
+  read: number
+  steadyPrompt: number
+  steadyRead: number
+  firstPrompt: number
+  firstRead: number
+  firstInput: number
+  firstCount: number
+}
+
 /** 当前会话的 ACC 压缩统计汇总。 */
 export interface AccStatsSummary {
   totalCompressions: number
@@ -177,7 +198,9 @@ export interface AccStatsSummary {
   forcedCompressions: number
   degradedAppends: number
   totalSavedTokens: number
-  /** 基于反事实底座自动压缩锯齿波基线计算的净节省 token（扣除 ACC 额外支出）。 */
+  /** 普通请求的原生线输入量减去实际线输入量（允许为负）。 */
+  totalAvoidedTokens: number
+  /** 原生线与实际线的总用量差（含两侧压缩调用与原生摘要）。 */
   totalNetSavedTokens: number
   /** 仿真过程中反事实曲线触顶并发生底座自动压缩的次数。 */
   counterfactualCompactions: number
@@ -186,14 +209,16 @@ export interface AccStatsSummary {
   averageSummaryTokens: number
   totalProtectedTokens: number
   averageProtectedTokens: number
-  /** 反事实基线估算净节省金额（USD）；无可用单价时为 `null`。 */
+  /** 反事实基线估算净节省金额（USD）；任一相关请求无法计价或无数据时为 `null`。 */
   totalNetSavedCost: number | null
-  /** 归因到 ACC 的额外支出金额（USD，含工具输出与缓存重建差价）；无可用单价时为 `null`。 */
+  /** 归因到 ACC 的额外调用支出金额（USD，状态查询与压缩尝试）；无可用单价时为 `null`。 */
   totalAccExtraCost: number | null
+  /** 稳态与压缩首轮缓存命中率对照。 */
+  cache: AccCacheSummary
   latestDepth: number
 }
 
-/** `/acc detail` 展示的单次压缩运行详情行。 */
+/** `/acc detail` 展示的单次压缩运行详情行（仅展示本周期释放量与调用费用，不做跨周期收益分摊）。 */
 export interface AccDetailRow {
   /** 会话内压缩序号（从 1 起算）。 */
   index: number
@@ -214,16 +239,14 @@ export interface AccDetailRow {
   protectedTokens?: number
   statusTokens?: number
   hints?: number
-  /** 本次压缩归因到的 `context_status` / `compress_context` 输出开销（估算或实测）。 */
-  extraOutputTokens: number
-  /** 反事实基线毛避免读入 token。 */
-  avoidedPromptTokens: number
-  /** 反事实基线净节省 token（`avoidedPromptTokens - extraOutputTokens - statusTokens`）。 */
-  netSavedTokens: number
-  /** 反事实基线毛节省金额（USD，含免除的底座压缩费）；无可用单价时为 `null`。 */
-  savedCost: number | null
-  /** ACC 额外支出金额（USD，含工具输出与压缩后首轮缓存重建差价）；无可用单价时为 `null`。 */
-  extraCost: number | null
-  /** 净节省金额（USD，`savedCost - extraCost`）；无可用单价时为 `null`。 */
-  netSavedCost: number | null
+  /** 本周期 `context_status` / `compress_context` 请求的已缓存输入 token。 */
+  extraCacheRead: number
+  /** 本周期上述请求的缓存写 token。 */
+  extraCacheWrite: number
+  /** 本周期上述请求的未缓存输入 token。 */
+  extraInput: number
+  /** 本周期上述请求的输出 token。 */
+  extraOutput: number
+  /** 本周期状态查询与压缩调用的整轮费用（USD），不含后续普通请求；任一请求无单价或无调用时为 `null`。 */
+  callCost: number | null
 }

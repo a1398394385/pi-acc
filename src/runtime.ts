@@ -476,6 +476,10 @@ export function compressContext(
     snapshot.pricing,
     params.thinkingMode,
     {
+      decision: {
+        turn: fold.turn,
+        anchorEntryId: runtime.anchor?.entryId ?? null,
+      },
       hints: runtime.hintCount,
       ...(runtime.lastStatusTokens === null ? {} : { statusTokens: runtime.lastStatusTokens }),
     },
