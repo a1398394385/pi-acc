@@ -34,7 +34,9 @@ Every call returns the latest snapshot and refreshes the round: the manifest it 
 const COMPRESS_DESCRIPTION
   = `Compress old conversation blocks into a summary (context management).
 
-Call context_status first: its manifest lists this round's compressible blocks as bN short ids (largest first). Then call with:
+Call this tool alone (never in parallel with other tool calls in the same assistant step).
+
+Use the latest valid, unconsumed manifest — either from context_status or supplied directly with a final notice (L3) / forced round. Pass:
 - keep: the bN short ids from that manifest that must stay in the context verbatim (recent/important ones).
 - summary: a working-state summary of every listed block NOT kept, structured in three parts:
   1. established findings: conclusions, root causes, exact file paths/values/decisions that later work depends on;
@@ -128,6 +130,26 @@ function textResult(text: string): AgentToolResult<unknown> {
   }
 }
 
+/**
+ * 判定 `compress_context` 是否与同一步的其他工具并发调用。
+ * @param toolCallId - 当前调用的 `toolCallId`。
+ * @param messages - 当前投影消息列表。
+ * @returns 触发并发守卫时的拒绝原因；允许单独执行时返回 `undefined`。
+ */
+export function concurrentCompressReason(toolCallId: string, messages: readonly AgentMessage[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === undefined || message.role !== 'assistant') continue
+    if (!message.content.some(block => block.type === 'toolCall' && block.id === toolCallId)) continue
+    const toolCallCount = message.content.filter(block => block.type === 'toolCall').length
+    if (toolCallCount > 1) {
+      return 'compress_context must be called alone (not alongside other tool calls in the same assistant step). Retry calling only compress_context.'
+    }
+    return undefined
+  }
+  return undefined
+}
+
 /** 构造 `context_status` 与 `compress_context` 工具定义。 */
 export function createAccTools(deps: AccToolDeps): [ToolDefinition, ToolDefinition] {
   const status = defineTool({
@@ -149,7 +171,12 @@ export function createAccTools(deps: AccToolDeps): [ToolDefinition, ToolDefiniti
     label: 'Compress Context',
     description: COMPRESS_DESCRIPTION,
     parameters: COMPRESS_PARAMETERS,
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      const projectedMessages = ctx.sessionManager.buildSessionProjection().entries.flatMap(entry => entry.messages)
+      const concurrent = concurrentCompressReason(toolCallId, projectedMessages)
+      if (concurrent !== undefined) {
+        throw new AccCompactionError(concurrent, 'ACC_CONCURRENT_COMPRESS')
+      }
       const { fold, runtime, snapshot } = scopeOf(ctx, deps)
       if (snapshot.plan.tier === 'none' && !runtime.forced) {
         throw belowActivationLine(snapshot, 'compress_context')

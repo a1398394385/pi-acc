@@ -13,6 +13,7 @@ import { foldBranch } from './fold.ts'
 import { anchorOf, createPricing } from './measure.ts'
 import { ACC_CONTEXT_BUDGET_PROMPT } from './prompt.ts'
 import {
+  ACC_FALLBACK_COOLDOWN_STEPS,
   ACC_MAX_FORCED_FAILURES,
   cancelForcedBelowActivation,
   decideNotices,
@@ -48,8 +49,22 @@ function formatFooter(runtime: AccRuntime, snapshot: AccSnapshot | null, context
 function clearVolatileState(runtime: AccRuntime): void {
   runtime.manifest = null
   runtime.anchor = null
-  runtime.milestone = 0
-  runtime.milestoneTier = 'none'
+  runtime.completedSteps = 0
+  runtime.initialized = false
+  runtime.lastReadingU = 0
+  runtime.lastBudget = null
+  runtime.lastProvider = undefined
+  runtime.lastModel = undefined
+  runtime.recentU = []
+  runtime.pendingPostCompressRefresh = null
+  runtime.inL2Cycle = false
+  runtime.l2FirstAwakened = false
+  runtime.lastCorrectionStep = null
+  runtime.lastNoticeStep = null
+  runtime.lastSuccessStep = null
+  runtime.opportunityBaselineA = null
+  runtime.lastHighRiskStep = null
+  runtime.lastStatusQueryStep = null
   runtime.ultimatumShown = false
   runtime.forced = false
   runtime.failures = 0
@@ -148,7 +163,9 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
     pi.on('session_tree', (_event, ctx) => {
       const runtime = runtimeOf(ctx.sessionManager.getSessionId())
       clearVolatileState(runtime)
+      runtime.pendingNativeReset = false
       runtime.fallback = false
+      runtime.fallbackSteps = 0
       runtime.overflowed = false
       runtime.pendingFallbackCompact = false
       runtime.allowInternalCompact = false
@@ -160,12 +177,14 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
     pi.on('session_compact', (_event, ctx) => {
       const runtime = runtimeOf(ctx.sessionManager.getSessionId())
       runtime.fallback = false
+      runtime.fallbackSteps = 0
       runtime.failures = 0
       runtime.overflowed = false
       runtime.pendingFallbackCompact = false
       runtime.allowInternalCompact = false
       runtime.submittedCommit = null
       clearVolatileState(runtime)
+      runtime.pendingNativeReset = true
       refreshFooterFromSession(ctx, config, runtime, isActive(ctx))
     })
 
@@ -330,6 +349,7 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
       const projectedMessages = projectedEntries.flatMap(entry => entry.messages)
 
       if (event.message.role === 'assistant') {
+        runtime.completedSteps += 1
         const nextAnchor = anchorOf(
           event.message,
           event.messageEntryId,
@@ -340,8 +360,17 @@ export function createAccExtension(overrides?: AccConfig): (pi: ExtensionAPI) =>
       }
 
       if (runtime.fallback) {
-        updateFooter(ctx, 'ACC fallback')
-        return entries.length > 0 ? { entries } : undefined
+        if (!runtime.overflowed) {
+          runtime.fallbackSteps += 1
+          if (runtime.fallbackSteps >= ACC_FALLBACK_COOLDOWN_STEPS) {
+            runtime.fallback = false
+            runtime.fallbackSteps = 0
+          }
+        }
+        if (runtime.fallback) {
+          updateFooter(ctx, 'ACC fallback')
+          return entries.length > 0 ? { entries } : undefined
+        }
       }
 
       const route = effectiveRoute(ctx, projectedMessages)

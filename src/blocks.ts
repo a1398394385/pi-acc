@@ -116,7 +116,8 @@ export function toolCallKey(assistantEntryId: string, toolCallId: string): strin
 }
 
 /**
- * 基于相邻消息窗口配对 `toolCall` 与 `toolResult`，避免跨轮复用相同 `toolCallId` 互相覆盖。
+ * 按投影时间顺序把每条 `toolResult` 一对一 FIFO 绑定到之前最近一条尚未配对的同 `toolCallId` 调用块，
+ * 支持跨步复用相同 `toolCallId` 且不会因中间夹杂 `acc-hint` 等非工具消息而丢失配对。
  * @param entries - 投影顺序条目列表。
  * @returns 调用方与结果的精确配对索引。
  */
@@ -124,44 +125,42 @@ export function pairToolEntries(entries: readonly AccEntry[]): ToolEntryPairing 
   const byCallKey = new Map<string, ToolCallPair>()
   const byResultEntryId = new Map<string, ToolCallPair>()
   const byCallEntryId = new Map<string, ToolCallPair[]>()
+  const pendingByCallId = new Map<string, ToolCallPair[]>()
 
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!
-    if (entry.message.role !== 'assistant') continue
-    const callMessage = entry.message
-    const pairs: ToolCallPair[] = []
-    const unmatched = new Map<string, ToolCallPair>()
-
-    for (const block of callMessage.content) {
-      if (block.type !== 'toolCall') continue
-      const pair: ToolCallPair = {
-        callEntry: entry,
-        callMessage,
-        callBlock: block,
-        resultEntry: undefined,
+  for (const entry of entries) {
+    if (entry.message.role === 'assistant') {
+      const callMessage = entry.message
+      const pairs: ToolCallPair[] = []
+      for (const block of callMessage.content) {
+        if (block.type !== 'toolCall') continue
+        const pair: ToolCallPair = {
+          callEntry: entry,
+          callMessage,
+          callBlock: block,
+          resultEntry: undefined,
+        }
+        pairs.push(pair)
+        let queue = pendingByCallId.get(block.id)
+        if (queue === undefined) {
+          queue = []
+          pendingByCallId.set(block.id, queue)
+        }
+        queue.push(pair)
+        const key = toolCallKey(entry.node.entryId, block.id)
+        if (!byCallKey.has(key)) {
+          byCallKey.set(key, pair)
+        }
       }
-      pairs.push(pair)
-      if (!unmatched.has(block.id)) {
-        unmatched.set(block.id, pair)
+      if (pairs.length > 0) {
+        byCallEntryId.set(entry.node.entryId, pairs)
       }
-      const key = toolCallKey(entry.node.entryId, block.id)
-      if (!byCallKey.has(key)) {
-        byCallKey.set(key, pair)
+    } else if (entry.message.role === 'toolResult') {
+      const queue = pendingByCallId.get(entry.message.toolCallId)
+      const matched = queue?.shift()
+      if (matched !== undefined) {
+        matched.resultEntry = entry
+        byResultEntryId.set(entry.node.entryId, matched)
       }
-    }
-
-    if (pairs.length === 0) continue
-    byCallEntryId.set(entry.node.entryId, pairs)
-
-    for (let nextIndex = index + 1; nextIndex < entries.length; nextIndex += 1) {
-      const candidate = entries[nextIndex]!
-      if (candidate.message.role === 'system') continue
-      if (candidate.message.role !== 'toolResult') break
-      const pair = unmatched.get(candidate.message.toolCallId)
-      if (pair === undefined) continue
-      pair.resultEntry = candidate
-      unmatched.delete(candidate.message.toolCallId)
-      byResultEntryId.set(candidate.node.entryId, pair)
     }
   }
 

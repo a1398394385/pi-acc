@@ -574,7 +574,7 @@ describe('pi-acc extension', () => {
     await expect(
       harness.runTool('compress_context', { keep: [], summary: 'summary' }, largeCtx),
     ).rejects.toMatchObject({
-      code: 'ACC_INVALID_KEEP',
+      code: 'ACC_MANIFEST_STALE',
     } satisfies Partial<AccCompactionError>)
     resetRuntime(sm.getSessionId())
   })
@@ -806,7 +806,9 @@ describe('pi-acc extension', () => {
     runtime.forced = true
     runtime.ultimatumShown = true
     runtime.failures = 2
-    runtime.milestone = 5
+    runtime.completedSteps = 5
+    runtime.lastReadingU = 1_200
+    runtime.inL2Cycle = true
 
     await harness.emit(
       'session_tree',
@@ -816,7 +818,9 @@ describe('pi-acc extension', () => {
     expect(runtime.forced).toBe(false)
     expect(runtime.ultimatumShown).toBe(false)
     expect(runtime.failures).toBe(0)
-    expect(runtime.milestone).toBe(0)
+    expect(runtime.completedSteps).toBe(0)
+    expect(runtime.lastReadingU).toBe(0)
+    expect(runtime.inL2Cycle).toBe(false)
     expect(runtime.manifest).toBeNull()
 
     await harness.runCommand('acc', 'status', ctx)

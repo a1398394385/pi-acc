@@ -9,7 +9,9 @@ import { join } from 'node:path'
 import {
   ACC_DEFAULT_PARAMS,
   ACC_DEFAULT_PERCENT_PARAMS,
+  ACC_DEFAULT_REFERENCE_WINDOW_CAP,
   ACC_MANIFEST_RENDER_BUDGET_MIN,
+  effectiveReferenceWindow,
   tokenBudget,
   type AccParams,
   type TokenUnit,
@@ -41,7 +43,8 @@ export interface AccConfig {
   tailTokens?: number
   tailTokensUnit?: TokenUnit
   tailUserMessages?: number
-  milestoneSteps?: number
+  /** 计算百分比档位时的参考窗口上限（千 token）；0 表示不限，默认 0。 */
+  referenceWindowCap?: number
   zoneLimitRatio?: number
   zoneLimitUnit?: TokenUnit
   /** 是否拦截手动压缩命令走 ACC；默认 `true`。 */
@@ -69,7 +72,7 @@ export interface ResolvedConfig {
   readonly tailTokens: number
   readonly tailTokensUnit: TokenUnit
   readonly tailUserMessages: number
-  readonly milestoneSteps: number
+  readonly referenceWindowCap: number
   readonly zoneLimitRatio: number
   readonly zoneLimitUnit: TokenUnit
   readonly interceptManual: boolean
@@ -99,7 +102,7 @@ const ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'tailTokens',
   'tailTokensUnit',
   'tailUserMessages',
-  'milestoneSteps',
+  'referenceWindowCap',
   'zoneLimitRatio',
   'zoneLimitUnit',
   'interceptManual',
@@ -127,7 +130,7 @@ const NON_NEGATIVE_INT_KEYS: ReadonlySet<string> = new Set([
   'tailTurns',
   'tailTokens',
   'tailUserMessages',
-  'milestoneSteps',
+  'referenceWindowCap',
 ])
 
 const POSITIVE_INT_KEYS: ReadonlySet<string> = new Set(['summaryBudgetMax', 'summaryDivisor'])
@@ -249,7 +252,7 @@ export function resolveConfig(config: AccConfig = {}): ResolvedConfig {
     tailTokens: config.tailTokens ?? defaults.tailTokens,
     tailTokensUnit: config.tailTokensUnit ?? 'percent',
     tailUserMessages: config.tailUserMessages ?? ACC_DEFAULT_PARAMS.tailUserMessages,
-    milestoneSteps: config.milestoneSteps ?? ACC_DEFAULT_PARAMS.milestoneSteps,
+    referenceWindowCap: config.referenceWindowCap ?? ACC_DEFAULT_REFERENCE_WINDOW_CAP,
     zoneLimitRatio: config.zoneLimitRatio ?? defaults.zoneLimitRatio,
     zoneLimitUnit: config.zoneLimitUnit ?? defaults.zoneLimitUnit,
     interceptManual: config.interceptManual ?? true,
@@ -269,18 +272,20 @@ function assertFiniteBudget(name: string, value: number): number {
  */
 export function paramsFor(config: ResolvedConfig, contextWindow: number | undefined): AccRuntimeParams {
   const usable = contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
+  const refWindow = effectiveReferenceWindow(contextWindow, config.referenceWindowCap)
   const rawL3 = assertFiniteBudget(
     'l3',
-    tokenBudget(config.lines.l3, config.l3Unit, contextWindow, ACC_DEFAULT_PARAMS.l3),
+    tokenBudget(config.lines.l3, config.l3Unit, refWindow, ACC_DEFAULT_PARAMS.l3),
   )
   const rawL2 = assertFiniteBudget(
     'l2',
-    tokenBudget(config.lines.l2, config.l2Unit, contextWindow, ACC_DEFAULT_PARAMS.l2),
+    tokenBudget(config.lines.l2, config.l2Unit, refWindow, ACC_DEFAULT_PARAMS.l2),
   )
   const rawL1 = assertFiniteBudget(
     'l1',
-    tokenBudget(config.lines.l1, config.l1Unit, contextWindow, ACC_DEFAULT_PARAMS.l1),
+    tokenBudget(config.lines.l1, config.l1Unit, refWindow, ACC_DEFAULT_PARAMS.l1),
   )
+  // l3 的 80% 安全护栏必须看模型真实窗口，避免参考窗口封顶掩盖小窗或大窗的真实容量上限。
   const l3 = Math.min(rawL3, usable ? Math.floor(contextWindow * 0.8) : Number.POSITIVE_INFINITY)
   const l2 = Math.min(rawL2, l3)
   const l1 = Math.min(rawL1, l2)
@@ -291,24 +296,24 @@ export function paramsFor(config: ResolvedConfig, contextWindow: number | undefi
     l3,
     target: assertFiniteBudget(
       'target',
-      tokenBudget(config.target, config.targetUnit, contextWindow, ACC_DEFAULT_PARAMS.target),
+      tokenBudget(config.target, config.targetUnit, refWindow, ACC_DEFAULT_PARAMS.target),
     ),
     minCompress: assertFiniteBudget(
       'minCompress',
-      tokenBudget(config.minCompress, config.minCompressUnit, contextWindow, ACC_DEFAULT_PARAMS.minCompress),
+      tokenBudget(config.minCompress, config.minCompressUnit, refWindow, ACC_DEFAULT_PARAMS.minCompress),
     ),
     summaryBudgetMax: assertFiniteBudget(
       'summaryBudgetMax',
       tokenBudget(
         config.summaryBudgetMax,
         config.summaryBudgetMaxUnit,
-        contextWindow,
+        refWindow,
         ACC_DEFAULT_PARAMS.summaryBudgetMax,
       ),
     ),
     tailTokens: assertFiniteBudget(
       'tailTokens',
-      tokenBudget(config.tailTokens, config.tailTokensUnit, contextWindow, ACC_DEFAULT_PARAMS.tailTokens),
+      tokenBudget(config.tailTokens, config.tailTokensUnit, refWindow, ACC_DEFAULT_PARAMS.tailTokens),
     ),
   }
 }

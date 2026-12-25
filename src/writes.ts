@@ -86,6 +86,8 @@ export function planWrites(
   }
 
   const pairing = pairToolEntries(view.entries)
+  const entryIndexById = new Map<string, number>()
+  view.entries.forEach((item, idx) => entryIndexById.set(item.node.entryId, idx))
   const inAccCleanupScope = (index: number): boolean => index > view.zoneEdge || strong
 
   const removed = new Set<string>()
@@ -94,6 +96,11 @@ export function planWrites(
   const rewriteReplacementById = new Map<string, AssistantMessage['content']>()
   const compressedBlocks: AccBlock[] = []
   const supersedes: string[] = []
+  const deferredStubCallerIndices: number[] = []
+  let firstPrimaryMutationIndex = -1
+  const markPrimaryMutation = (index: number): void => {
+    if (firstPrimaryMutationIndex === -1) firstPrimaryMutationIndex = index
+  }
   let supersededTokens = 0
 
   // 先处理 assistant 调用方：确保被移除或改写的 toolCall 对应结果同步加入 removed，避免顺序敏感产生孤儿。
@@ -104,8 +111,6 @@ export function planWrites(
     const isProtected = view.protectedIndices.has(index)
     const pairs = pairing.byCallEntryId.get(entry.node.entryId) ?? []
 
-    const entryIndexById = new Map<string, number>()
-    view.entries.forEach((item, idx) => entryIndexById.set(item.node.entryId, idx))
     const accCallIdsToDrop = new Set<string>()
     if (inAccCleanupScope(index) && !isProtected) {
       for (const pair of pairs) {
@@ -145,21 +150,41 @@ export function planWrites(
     )
     const touched = dropped.length > 0 || hasAccCallToDrop || (thinkingFollowsTools && hasThinking) || inFrozen || anyResultTargeted
     const rest = filterAssistantContent(message, dropThinking, dropText, accCallIdsToDrop)
+    let hasStubResult = false
+    let hasLiveTargetedResult = false
     const resultsLeave = rest.every((block) => {
       if (block.type !== 'toolCall') return true
       const pair = pairing.byCallKey.get(toolCallKey(entry.node.entryId, block.id))
       if (pair === undefined || pair.resultEntry === undefined || pair.resultEntry.node.immutable) return false
-      return pair.resultEntry.blocks.every(item => targets.has(blockId(item.ref.entryId, item.ref.part)))
+      // 旧残桩不进候选清单，无法通过 targets 命中；在本次清理范围内且残桩与调用方都不在保护尾时，
+      // 允许随整组一起离开，避免全残桩调用壳永久滞留。
+      if (pair.resultEntry.node.stub) {
+        hasStubResult = true
+        const resultIndex = entryIndexById.get(pair.resultEntry.node.entryId)
+        const resultProtected = resultIndex !== undefined && view.protectedIndices.has(resultIndex)
+        return inAccCleanupScope(index) && !isProtected && !resultProtected
+      }
+      const leaves = pair.resultEntry.blocks.every(item => targets.has(blockId(item.ref.entryId, item.ref.part)))
+      if (leaves) hasLiveTargetedResult = true
+      return leaves
     })
 
-    if (touched && rest.every(block => block.type === 'toolCall') && resultsLeave) {
-      removed.add(entry.node.entryId)
-      for (const pair of pairs) {
-        if (pair.resultEntry !== undefined && !pair.resultEntry.node.immutable) {
-          removed.add(pair.resultEntry.node.entryId)
-        }
+    if (rest.every(block => block.type === 'toolCall') && resultsLeave) {
+      if (!strong && hasStubResult && !hasLiveTargetedResult && !dropThinking && !dropText && !hasAccCallToDrop) {
+        // 普通压缩下，纯旧残桩组暂缓到前缀边界确定后再决定是否清理，避免跨越保留业务块破坏左侧 KV 缓存。
+        deferredStubCallerIndices.push(index)
+        continue
       }
-      continue
+      if (touched || hasStubResult) {
+        markPrimaryMutation(index)
+        removed.add(entry.node.entryId)
+        for (const pair of pairs) {
+          if (pair.resultEntry !== undefined && !pair.resultEntry.node.immutable) {
+            removed.add(pair.resultEntry.node.entryId)
+          }
+        }
+        continue
+      }
     }
 
     const effectiveDropThinking = dropped.some(block => block.ref.part === 'thinking')
@@ -179,6 +204,7 @@ export function planWrites(
     }
     const dropAccCallsInRewrite = effectiveAccCallIdsToDrop.size > 0
     if (effectiveDropThinking || effectiveDropText || dropAccCallsInRewrite) {
+      markPrimaryMutation(index)
       const replacementContent = filterAssistantContent(
         message,
         effectiveDropThinking,
@@ -231,6 +257,7 @@ export function planWrites(
         continue
       }
       if (dropped.length > 0) {
+        markPrimaryMutation(index)
         if (pair === undefined || removed.has(pair.callEntry.node.entryId)) {
           removed.add(entry.node.entryId)
         } else {
@@ -240,13 +267,52 @@ export function planWrites(
       continue
     }
 
-    if (dropped.length > 0 || (inFrozen && (entry.blocks.length === 0 || entry.summary || entry.node.hint))) {
+    if (dropped.length > 0 || (inFrozen && (entry.blocks.length === 0 || entry.summary))) {
+      if (dropped.length > 0) markPrimaryMutation(index)
       removed.add(entry.node.entryId)
       if (entry.summary) {
         supersedes.push(entry.node.entryId)
         supersededTokens += entry.tokens
       }
     }
+  }
+
+  // 判定普通压缩清理某个活跃区无块提示或纯残桩壳时，是否会跨越后续被保留的业务节点而破坏前缀 KV 缓存。
+  const canCleanWithoutBreakingPrefix = (candidateIndex: number): boolean => {
+    if (strong) return true
+    if (!inAccCleanupScope(candidateIndex) || view.protectedIndices.has(candidateIndex)) return false
+    if (firstPrimaryMutationIndex === -1 || candidateIndex >= firstPrimaryMutationIndex) return true
+    for (let cursor = candidateIndex + 1; cursor < firstPrimaryMutationIndex; cursor += 1) {
+      const between = view.entries[cursor]
+      if (between === undefined || removed.has(between.node.entryId)) continue
+      if (between.node.hint) continue
+      if (between.message.role === 'toolResult' && between.node.stub) continue
+      return false
+    }
+    return true
+  }
+
+  // 倒序清理不破坏前缀缓存的纯旧残桩调用组（包含其配对残桩结果），保证相邻多个纯残桩组可连续回收。
+  for (let i = deferredStubCallerIndices.length - 1; i >= 0; i -= 1) {
+    const callerIndex = deferredStubCallerIndices[i]!
+    if (!canCleanWithoutBreakingPrefix(callerIndex)) continue
+    const callerEntry = view.entries[callerIndex]
+    if (callerEntry === undefined || callerEntry.node.immutable) continue
+    const pairs = pairing.byCallEntryId.get(callerEntry.node.entryId) ?? []
+    removed.add(callerEntry.node.entryId)
+    for (const pair of pairs) {
+      if (pair.resultEntry !== undefined && !pair.resultEntry.node.immutable) {
+        removed.add(pair.resultEntry.node.entryId)
+      }
+    }
+  }
+
+  // acc-hint 描述的是压缩前的上下文读数/清单/强压指令且从不成为候选块：
+  // 强压时全部清理；普通压缩仅清理非冻结区且不会打断保留块前缀缓存的过期提示。
+  for (let index = 0; index < view.entries.length; index += 1) {
+    const entry = view.entries[index]!
+    if (entry.node.immutable || !entry.node.hint || removed.has(entry.node.entryId)) continue
+    if (canCleanWithoutBreakingPrefix(index)) removed.add(entry.node.entryId)
   }
 
   // 按投影顺序排列 compressedBlocks，保持声明顺序确定。

@@ -274,9 +274,9 @@ describe('decision anchor, cache summary, and detail/stats analysis', () => {
   })
 })
 
-describe('milestoneTier retention within same tier', () => {
-  it('retains consumed milestone credit inside L2 and resets only when tier changes', () => {
-    const sid = 'milestone-tier-test'
+describe('four-layer context awareness notices', () => {
+  it('sends first check in L2, throttles repeats, escalates on high risk, and refreshes neutral reading on 5% delta', () => {
+    const sid = 'four-layer-notice-test'
     resetRuntime(sid)
     const runtime = runtimeOf(sid)
     const params: AccRuntimeParams = {
@@ -284,10 +284,9 @@ describe('milestoneTier retention within same tier', () => {
       l1: 100_000,
       l2: 200_000,
       l3: 400_000,
-      milestoneSteps: 10,
       thinkingMode: 'independent',
     }
-    const makeSnap = (total: number, tier: 'none' | 'L1' | 'L2' | 'L3'): AccSnapshot => ({
+    const makeSnap = (total: number, tier: 'none' | 'L1' | 'L2' | 'L3', compressible = true): AccSnapshot => ({
       view: {
         entries: [],
         blocks: [],
@@ -300,25 +299,49 @@ describe('milestoneTier retention within same tier', () => {
       },
       params,
       total,
+      usageTokens: total,
+      opportunityTokens: total,
+      compressible,
+      hasPriorHistory: false,
       plan: { tier, method: tier === 'L3' ? 'strong' : 'normal', pendingStrong: false },
       manifest: { text: '', numbers: [], exempt: 0 },
       projected: total,
       pricing: createPricing(),
+      provider: 'anthropic',
+      model: 'claude-sonnet-4',
     })
 
-    expect(decideNotices(makeSnap(300_000, 'L2'), runtime)).toHaveLength(1)
-    expect(runtime.milestone).toBe(5)
-    expect(runtime.milestoneTier).toBe('L2')
+    // 首次进入 L2 且可压缩：发首次 [compression check]
+    const first = decideNotices(makeSnap(300_000, 'L2'), runtime)
+    expect(first).toHaveLength(1)
+    expect(first[0]).toContain('[compression check]')
+    expect(runtime.inL2Cycle).toBe(true)
+    expect(runtime.l2FirstAwakened).toBe(true)
 
-    expect(decideNotices(makeSnap(240_000, 'L2'), runtime)).toEqual([])
-    expect(runtime.milestone).toBe(5)
+    // 同一步小幅波动：静默
+    runtime.completedSteps += 1
+    expect(decideNotices(makeSnap(305_000, 'L2'), runtime)).toEqual([])
 
-    expect(decideNotices(makeSnap(150_000, 'L1'), runtime)).toEqual([])
-    expect(runtime.milestone).toBe(0)
-    expect(runtime.milestoneTier).toBe('L1')
+    // 增量达到 5%（20K）：发中性读数 [context: ...]
+    runtime.completedSteps += 1
+    const reading = decideNotices(makeSnap(325_000, 'L2'), runtime)
+    expect(reading).toEqual(['[context: 325K/400K]'])
 
-    expect(decideNotices(makeSnap(240_000, 'L2'), runtime)).toHaveLength(1)
-    expect(runtime.milestone).toBe(2)
+    // 余量 ≤5%（385K / 400K）：发高风险 [context pressure]
+    runtime.completedSteps += 1
+    const pressure = decideNotices(makeSnap(385_000, 'L2'), runtime)
+    expect(pressure).toHaveLength(1)
+    expect(pressure[0]).toContain('[context pressure]')
+
+    // 冷却期内再次达到余量 ≤5%：不再刷高风险预警
+    runtime.completedSteps += 1
+    expect(decideNotices(makeSnap(386_000, 'L2'), runtime)).toEqual([])
+
+    // 回落到 L1 退出 L2 周期
+    runtime.completedSteps += 1
+    decideNotices(makeSnap(150_000, 'L1'), runtime)
+    expect(runtime.inL2Cycle).toBe(false)
+    expect(runtime.l2FirstAwakened).toBe(false)
     resetRuntime(sid)
   })
 })

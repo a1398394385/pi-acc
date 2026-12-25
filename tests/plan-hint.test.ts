@@ -8,8 +8,12 @@ import {
   PENDING_STRONG_NOTE,
   STRONG_ZONE_INSTRUCTION,
   TIER_INSTRUCTIONS,
+  formatContextTokens,
+  renderContextReading,
   renderEphemeral,
-  renderMilestone,
+  renderFirstCheckNotice,
+  renderPeriodicCheckNotice,
+  renderPressureNotice,
   renderStatus,
   renderStatusHeader,
   type AccStatusFields,
@@ -17,11 +21,12 @@ import {
 import {
   ACC_DEFAULT_PARAMS,
   ACC_DEFAULT_PERCENT_PARAMS,
+  ACC_DEFAULT_REFERENCE_WINDOW_CAP,
   ACC_MANIFEST_RENDER_BUDGET_MIN,
   computeRoundPlan,
   computeSummaryBudget,
   computeTier,
-  milestoneFor,
+  effectiveReferenceWindow,
   tokenBudget,
   zoneLimitTokens,
 } from '../src/plan.ts'
@@ -94,20 +99,13 @@ describe('computeTier', () => {
   })
 })
 
-describe('milestoneFor', () => {
-  it('stays at 0 at or below L2 and outside a usable band', () => {
-    expect(milestoneFor(p.l2, p)).toBe(0)
-    expect(milestoneFor(p.l2 + 1, { ...p, milestoneSteps: 0 })).toBe(0)
-    expect(milestoneFor(p.l2 + 1, { ...p, l3: p.l2 })).toBe(0)
-  })
-
-  it('reports the highest crossed sub-line and saturates at the step count', () => {
-    const step = (p.l3 - p.l2) / 10
-    expect(milestoneFor(p.l2 + 1, p)).toBe(1)
-    expect(milestoneFor(Math.round(p.l2 + step), p)).toBe(1)
-    expect(milestoneFor(Math.round(p.l2 + 5 * step), p)).toBe(5)
-    expect(milestoneFor(p.l3, p)).toBe(10)
-    expect(milestoneFor(p.l3 + 500_000, p)).toBe(10)
+describe('effectiveReferenceWindow', () => {
+  it('caps only windows larger than a positive cap and passes through otherwise', () => {
+    expect(effectiveReferenceWindow(undefined, 200)).toBeUndefined()
+    expect(effectiveReferenceWindow(0, 200)).toBeUndefined()
+    expect(effectiveReferenceWindow(1_000_000, 0)).toBe(1_000_000)
+    expect(effectiveReferenceWindow(128_000, 200)).toBe(128_000)
+    expect(effectiveReferenceWindow(1_000_000, 200)).toBe(200_000)
   })
 })
 
@@ -185,7 +183,7 @@ describe('resolveConfig and paramsFor', () => {
       tailTurns: ACC_DEFAULT_PARAMS.tailTurns,
       tailTokens: ACC_DEFAULT_PERCENT_PARAMS.tailTokens,
       tailUserMessages: ACC_DEFAULT_PARAMS.tailUserMessages,
-      milestoneSteps: ACC_DEFAULT_PARAMS.milestoneSteps,
+      referenceWindowCap: ACC_DEFAULT_REFERENCE_WINDOW_CAP,
       zoneLimitRatio: ACC_DEFAULT_PERCENT_PARAMS.zoneLimitRatio,
       zoneLimitUnit: 'percent',
       interceptManual: true,
@@ -213,6 +211,11 @@ describe('resolveConfig and paramsFor', () => {
       l1: 200_000,
       l2: 400_000,
       l3: 600_000,
+    })
+    expect(paramsFor(resolveConfig({ referenceWindowCap: 200 }), 1_000_000)).toMatchObject({
+      l1: 50_000,
+      l2: 100_000,
+      l3: 160_000,
     })
   })
 })
@@ -307,30 +310,42 @@ describe('loadAccConfig', () => {
 describe('hint rendering', () => {
   const ROW = '[compress-hint] tier=L1 compress=normal zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0'
   const STATUS_ROW = '[context-status] tier=L1 compress=normal zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0'
+  const BUDGET_LINE = 'Summary budget: at most min((compressed + merged old summaries) / 3, 8000) tokens (hard cap 8000 tokens).'
   const POINTER = "Compression manifest: call the context_status tool to list this round's candidate blocks (short ids)."
-  const FORCED_POINTER = "Compression manifest: the context_status return above lists this round's candidate blocks (short ids) — compress from it now."
+  const SUPPLIED_POINTER = 'Compression manifest: use the manifest supplied in the next message directly — do not call context_status again.'
 
-  it('renders ephemeral hints for normal, none, strong, pending-strong, and forced rounds', () => {
-    expect(renderEphemeral(fields(), p)).toBe([ROW, TIER_INSTRUCTIONS.L1(p), POINTER].join('\n'))
+  it('formats neutral context readings and L2/pressure notices', () => {
+    expect(formatContextTokens(0)).toBe('0')
+    expect(formatContextTokens(999)).toBe('999')
+    expect(formatContextTokens(1_500)).toBe('2K')
+    expect(renderContextReading(120_400, 160_000)).toBe('[context: 120K/160K]')
+    expect(renderFirstCheckNotice(120_000, 160_000)).toContain('[compression check]')
+    expect(renderPeriodicCheckNotice(120_000, 160_000)).toContain('[compression check]')
+    expect(renderPressureNotice(155_000, 160_000)).toContain('[context pressure]')
+  })
+
+  it('renders ephemeral hints for normal, none, strong, pending-strong, L3, and forced rounds', () => {
+    expect(renderEphemeral(fields(), p)).toBe([ROW, TIER_INSTRUCTIONS.L1(p), BUDGET_LINE, POINTER].join('\n'))
     expect(renderEphemeral(fields({ tier: 'none' }), p)).toBe([
       '[compress-hint] tier=none compress=normal zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0',
       POINTER,
     ].join('\n'))
     expect(renderEphemeral(fields({ method: 'strong' }), p)).toContain(STRONG_ZONE_INSTRUCTION)
     expect(renderEphemeral(fields({ pendingStrong: true }), p)).toContain(PENDING_STRONG_NOTE)
+    expect(renderEphemeral(fields({ tier: 'L3', method: 'strong' }), p, false, { usedTokens: 165_000, budgetTokens: 160_000 })).toBe([
+      '[context: 165K/160K]',
+      '[compress-hint] tier=L3 compress=strong zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0',
+      TIER_INSTRUCTIONS.L3(p),
+      STRONG_ZONE_INSTRUCTION,
+      BUDGET_LINE,
+      SUPPLIED_POINTER,
+    ].join('\n'))
     expect(renderEphemeral(fields(), p, true)).toBe([
       '[compress-hint] tier=L1 compress=strong zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0',
       FORCED_COMPRESSION_INSTRUCTION,
       STRONG_ZONE_INSTRUCTION,
-      FORCED_POINTER,
-    ].join('\n'))
-  })
-
-  it('renders milestones with the sub-line counter at the end of the status row', () => {
-    expect(renderMilestone(fields({ tier: 'L2' }), p, 3)).toBe([
-      '[compress-hint] tier=L2 compress=normal zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0 milestone=3/10',
-      TIER_INSTRUCTIONS.L2(p),
-      POINTER,
+      BUDGET_LINE,
+      SUPPLIED_POINTER,
     ].join('\n'))
   })
 
@@ -338,12 +353,14 @@ describe('hint rendering', () => {
     expect(renderStatusHeader(fields(), p)).toBe([
       STATUS_ROW,
       TIER_INSTRUCTIONS.L1(p),
+      BUDGET_LINE,
       'Current compression manifest (largest first; bN | tokens | age in user turns, 0t=current | preview). compress_context folds exactly the UNKEPT blocks of this list — keep ids must come from it, and one successful compress consumes it; call context_status again for the next round:',
     ].join('\n'))
     expect(renderStatus(fields(), p, true)).toBe([
       '[context-status] tier=L1 compress=strong zone=100 tokens active=900 tokens projected=300 tokens activeBlocks=4 exemptBlocks=0',
       FORCED_COMPRESSION_INSTRUCTION,
       STRONG_ZONE_INSTRUCTION,
+      BUDGET_LINE,
       'Current compression manifest (largest first; bN | tokens | age in user turns, 0t=current | preview). compress_context folds exactly the UNKEPT blocks of this list — keep ids must come from it, and one successful compress consumes it. Compress from this list now:',
       'b1 | 50 | 2t | intent',
     ].join('\n'))
@@ -353,13 +370,14 @@ describe('hint rendering', () => {
 describe('summarizeRecords and formatStatsReport', () => {
   it('handles empty record lists', () => {
     const empty = summarizeRecords([])
-    expect(empty).toEqual({
+    expect(empty).toMatchObject({
       totalCompressions: 0,
       strongCompressions: 0,
       forcedCompressions: 0,
       degradedAppends: 0,
       totalSavedTokens: 0,
       totalNetSavedTokens: 0,
+      totalAvoidedTokens: 0,
       counterfactualCompactions: 0,
       totalCompressedBlocks: 0,
       totalSummaryTokens: 0,
@@ -387,13 +405,14 @@ describe('summarizeRecords and formatStatsReport', () => {
         compressedBlockIds: ['c', 'd', 'e'],
       }),
     ])
-    expect(summary).toEqual({
+    expect(summary).toMatchObject({
       totalCompressions: 2,
       strongCompressions: 1,
       forcedCompressions: 1,
       degradedAppends: 1,
       totalSavedTokens: 13_000,
       totalNetSavedTokens: 13_000,
+      totalAvoidedTokens: 0,
       counterfactualCompactions: 0,
       totalCompressedBlocks: 5,
       totalSummaryTokens: 1_700,

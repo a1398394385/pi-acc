@@ -6,6 +6,7 @@ export type AccErrorCode =
   | 'ACC_CONTEXT_TOO_SMALL'
   | 'ACC_NO_MANIFEST'
   | 'ACC_MANIFEST_CONSUMED'
+  | 'ACC_MANIFEST_STALE'
   | 'ACC_COMMIT_PENDING'
   | 'ACC_INVALID_KEEP'
   | 'ACC_OVER_TARGET'
@@ -13,6 +14,7 @@ export type AccErrorCode =
   | 'ACC_SUMMARY_OVER_BUDGET'
   | 'ACC_NOTHING_TO_COMPRESS'
   | 'ACC_FORCED_ROUND'
+  | 'ACC_CONCURRENT_COMPRESS'
   | 'ACC_DEGRADED'
 
 export class AccCompactionError extends Error {
