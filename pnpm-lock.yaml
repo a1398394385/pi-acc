@@ -21,8 +21,8 @@ importers:
         specifier: '*'
         version: 1.10.0
       acc-tokenizer:
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: ^0.1.1
+        version: 0.1.1
     devDependencies:
       '@types/node':
         specifier: ^22.19.0
@@ -393,8 +393,8 @@ packages:
   '@vitest/utils@4.1.12':
     resolution: {integrity: sha512-Q3awXrwOfEV+qc3WmO5ONyE0yO7Q1gQ9/oyHxGLZ/pl7N3NO/ZztqQwKLuwMkV+CA1JYSIeO3gkHnRDIo4AVaA==}
 
-  acc-tokenizer@0.1.0:
-    resolution: {integrity: sha512-84u4Aq9teZbnyltYm1OzIQEMkydvGbXPTESCyDiTkArIx+RS+0eJD9GXJ2dLC5RvgG8tLg0MxWtYiZYPHxjT2g==}
+  acc-tokenizer@0.1.1:
+    resolution: {integrity: sha512-iDberoFm0dTL10Gk+7as04UxQf4tPPuN7NuhzQNpq97JI+3OEXvh+GexQewKGg7q5RUFME1j4HHsPQadIJweEg==}
     engines: {node: '>=22.19.0'}
 
   agent-base@7.1.4:
@@ -1450,7 +1450,7 @@ snapshots:
       convert-source-map: 2.0.0
       tinyrainbow: 3.2.1
 
-  acc-tokenizer@0.1.0: {}
+  acc-tokenizer@0.1.1: {}
 
   agent-base@7.1.4: {}
 
