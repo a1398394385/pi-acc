@@ -45,6 +45,6 @@
     "vitest": "^4.1.0"
   },
   "dependencies": {
-    "acc-tokenizer": "^0.1.1"
+    "acc-tokenizer": "^0.1.3"
   }
 }
